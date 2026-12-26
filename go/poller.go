@@ -29,10 +29,12 @@ type statuses interface {
 
 // Poller watches open pages on one channel until they settle.
 //
-// Several at once share the channel's request budget, so the oldest is asked
-// about first when there is not enough to go round: it is the one somebody is
-// still standing over. A 429 backs off the whole channel rather than the one
-// page, because the limit belongs to the key.
+// Several at once share the channel's request budget. When there is not enough
+// to go round, a page nobody has asked about yet goes first, then the one asked
+// about longest ago, and the oldest wins a tie. Going by age alone would let
+// the first few pages spend every minute's budget and never reach the rest. A
+// 429 backs off the whole channel rather than the one page, because the limit
+// belongs to the key.
 type Poller struct {
 	// Budget is how many requests a minute polling may spend. The rest of the
 	// channel's allowance is left for sending.
@@ -111,13 +113,22 @@ func (p *Poller) Tick(ctx context.Context) (map[string]Status, error) {
 			due = append(due, page)
 		}
 	}
-	sort.Slice(due, func(i, j int) bool { return due[i].started.Before(due[j].started) })
+	// A page that has never been polled has the zero time, which sorts first.
+	sort.Slice(due, func(i, j int) bool {
+		if !due[i].lastPoll.Equal(due[j].lastPoll) {
+			return due[i].lastPoll.Before(due[j].lastPoll)
+		}
+		return due[i].started.Before(due[j].started)
+	})
 
 	for _, page := range due {
-		if !p.take(at) {
+		// The requests before this one took time, so each is charged when it
+		// is made and not when the tick began.
+		asked := p.now()
+		if !p.take(asked) {
 			break
 		}
-		page.lastPoll = at
+		page.lastPoll = asked
 		status, err := p.channel.Status(ctx, page.messageID)
 		if err != nil {
 			var limited *RateLimited

@@ -23,11 +23,16 @@ class StubChannel:
 
     def __init__(self):
         self.asked = []
+        self.timeouts = []
         self.answers = {}
         self.raise_next = None
+        self.on_ask = None
 
-    def status(self, message_id):
+    def status(self, message_id, timeout=None):
         self.asked.append(message_id)
+        self.timeouts.append(timeout)
+        if self.on_ask is not None:
+            self.on_ask()
         if self.raise_next is not None:
             err, self.raise_next = self.raise_next, None
             raise err
@@ -109,6 +114,32 @@ class Budget(unittest.TestCase):
         poller.tick()
         self.assertEqual(len(self.channel.asked), 2)
 
+    def test_a_slow_request_is_charged_when_it_is_made(self):
+        poller = Poller(self.channel, budget_per_min=2, clock=self.clock,
+                        sleep=lambda s: None)
+        poller.watch(FIRST)
+        poller.watch(SECOND)
+        # The first request goes out at 0 and takes five seconds, so the second
+        # goes out at 5 and is still inside the minute at 61.
+        self.channel.on_ask = lambda: self.clock.advance(5)
+        poller.tick()
+        self.assertEqual(len(self.channel.asked), 2)
+
+        self.channel.on_ask = None
+        self.clock.t = 1061.0
+        poller.tick()
+        self.assertEqual(len(self.channel.asked), 3)
+
+    def test_a_page_asked_late_in_a_slow_tick_waits_its_full_turn(self):
+        self.poller.watch(FIRST)
+        self.clock.advance(1)
+        self.poller.watch(SECOND)
+        # Asked two seconds apart, so by the second tick only the first is due.
+        self.channel.on_ask = lambda: self.clock.advance(2)
+        self.poller.tick()
+        self.poller.tick()
+        self.assertEqual(self.channel.asked, [FIRST, SECOND, FIRST])
+
     def test_the_oldest_page_gets_the_last_token(self):
         # Two pages, one token. The one that has been waiting longest is the
         # one somebody is still standing over.
@@ -119,6 +150,32 @@ class Budget(unittest.TestCase):
         poller.watch(SECOND)
         poller.tick()
         self.assertEqual(self.channel.asked, [FIRST])
+
+    def test_page_31_gets_its_turn_while_the_first_thirty_stay_open(self):
+        ids = ["mm_%032x" % n for n in range(POLL_BUDGET_PER_MIN + 1)]
+        for message_id in ids:
+            self.poller.watch(message_id)
+            self.clock.advance(0.001)
+        self.channel.answers[ids[-1]] = {"id": ids[-1], "state": "acked"}
+        # The first budget goes on the older thirty, the next one opens a
+        # minute on.
+        settled = {}
+        for _ in range(62):
+            settled.update(self.poller.tick())
+            self.clock.advance(1)
+        self.assertEqual(list(settled), [ids[-1]])
+        self.assertEqual(self.poller.open_count, POLL_BUDGET_PER_MIN)
+
+    def test_the_page_asked_about_longest_ago_goes_next(self):
+        poller = Poller(self.channel, budget_per_min=1, clock=self.clock,
+                        sleep=lambda s: None)
+        poller.watch(FIRST)
+        self.clock.advance(1)
+        poller.watch(SECOND)
+        for _ in range(4):
+            poller.tick()
+            self.clock.advance(60)
+        self.assertEqual(self.channel.asked, [FIRST, SECOND, FIRST, SECOND])
 
     def test_both_get_asked_about_once_there_is_room(self):
         self.poller.watch(FIRST)
@@ -198,6 +255,40 @@ class Settling(unittest.TestCase):
         self.assertEqual(settled, {})
         self.assertEqual(poller.open_count, 1)
         self.assertTrue(sleeps)
+
+    def timed(self):
+        poller = Poller(self.channel, clock=self.clock, sleep=self.clock.advance)
+        poller.watch(FIRST)
+        return poller
+
+    def test_run_does_not_ask_again_once_the_timeout_is_up(self):
+        poller = self.timed()
+
+        def ack_the_second():
+            if len(self.channel.asked) == 2:
+                self.channel.answers[FIRST] = {"id": FIRST, "state": "acked"}
+
+        self.channel.on_ask = ack_the_second
+        self.assertEqual(poller.run(timeout=0.1, interval=10), {})
+        self.assertEqual(poller.open_count, 1)
+        self.assertEqual(self.channel.asked, [FIRST])
+        self.assertLess(self.clock.t, 1001)
+
+    def test_a_request_gets_no_longer_than_the_time_left(self):
+        self.timed().run(timeout=5)
+        self.assertEqual(self.channel.timeouts, [5, 2])
+
+    def test_a_slow_request_leaves_no_time_for_the_next_page(self):
+        poller = self.timed()
+        poller.watch(SECOND)
+        self.channel.on_ask = lambda: self.clock.advance(5)
+        poller.run(timeout=5)
+        self.assertEqual(self.channel.asked, [FIRST])
+
+    def test_a_timeout_of_zero_looks_once(self):
+        self.channel.answers[FIRST] = {"id": FIRST, "state": "acked"}
+        self.assertEqual(list(self.timed().run(timeout=0)), [FIRST])
+        self.assertEqual(self.channel.timeouts, [None])
 
     def test_watching_the_same_page_twice_is_one_page(self):
         self.poller.watch(FIRST)

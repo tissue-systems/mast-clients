@@ -1,4 +1,7 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use crate::transport::BoxFuture;
@@ -35,10 +38,12 @@ impl Watched {
 
 /// Watches open pages on one channel until they settle.
 ///
-/// Several at once share the channel's request budget, so the oldest is asked
-/// about first when there is not enough to go round: it is the one somebody is
-/// still standing over. A 429 backs off the whole channel rather than the one
-/// page, because the limit belongs to the key.
+/// Several at once share the channel's request budget. When there is not enough
+/// to go round, a page nobody has asked about yet goes first, then the one
+/// asked about longest ago, and the oldest wins a tie. Going by age alone would
+/// let the first few pages spend every minute's budget and never reach the
+/// rest. A 429 backs off the whole channel rather than the one page, because
+/// the limit belongs to the key.
 pub struct Poller<'a> {
     channel: &'a Channel,
     budget: usize,
@@ -122,29 +127,41 @@ impl<'a> Poller<'a> {
 
     /// Ask about whatever is due and affordable, and report what settled.
     pub async fn tick(&mut self) -> Result<HashMap<String, Status>, Error> {
+        self.look(None).await
+    }
+
+    /// One tick, in which no request starts at or runs past the deadline.
+    async fn look(&mut self, deadline: Option<f64>) -> Result<HashMap<String, Status>, Error> {
         let mut settled = HashMap::new();
         let at = (self.clock)();
         if at < self.paused_until {
             return Ok(settled);
         }
 
-        let mut due: Vec<(String, f64)> = self
+        let mut due: Vec<(String, f64, f64)> = self
             .open
             .iter()
             .filter(|(_, page)| page.due(at))
-            .map(|(id, page)| (id.clone(), page.started))
+            .map(|(id, page)| (id.clone(), page.last_poll, page.started))
             .collect();
-        due.sort_by(|a, b| a.1.total_cmp(&b.1));
+        due.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
 
-        for (message_id, _) in due {
-            if !self.take(at) {
+        for (message_id, _, _) in due {
+            let left = self.left(deadline);
+            if left.is_some_and(|left| left.is_zero()) {
+                break;
+            }
+            // The requests before this one took time, so each is charged when
+            // it is made and not when the tick began.
+            let asked = (self.clock)();
+            if !self.take(asked) {
                 break;
             }
             if let Some(page) = self.open.get_mut(&message_id) {
-                page.last_poll = at;
+                page.last_poll = asked;
             }
 
-            match self.channel.status(&message_id).await {
+            match self.ask(&message_id, left).await {
                 Ok(status) => {
                     let done = status.done();
                     self.last.insert(message_id.clone(), status.clone());
@@ -172,29 +189,66 @@ impl<'a> Poller<'a> {
         Ok(settled)
     }
 
+    /// Read one status, giving up on it once the time left is gone.
+    async fn ask(&self, message_id: &str, left: Option<Duration>) -> Result<Status, Error> {
+        let mut status = pin!(self.channel.status(message_id));
+        let mut limit = None;
+        poll_fn(|cx| {
+            if let Poll::Ready(answer) = status.as_mut().poll(cx) {
+                return Poll::Ready(answer);
+            }
+            let Some(left) = left else {
+                return Poll::Pending;
+            };
+            limit
+                .get_or_insert_with(|| self.pause(left))
+                .as_mut()
+                .poll(cx)
+                .map(|()| Err(Error::Unreachable("the wait ran out of time".into())))
+        })
+        .await
+    }
+
+    /// How long is left before a deadline, zero once it has passed.
+    fn left(&self, deadline: Option<f64>) -> Option<Duration> {
+        let left = (deadline? - (self.clock)()).max(0.0);
+        Some(Duration::try_from_secs_f64(left).unwrap_or(Duration::MAX))
+    }
+
+    fn pause(&self, wait: Duration) -> BoxFuture<'static, ()> {
+        match &self.sleeper {
+            Some(sleeper) => sleeper(wait),
+            #[cfg(feature = "tokio")]
+            None => Box::pin(tokio::time::sleep(wait)),
+            // Only run has a deadline to pause for, and it needs the feature.
+            #[cfg(not(feature = "tokio"))]
+            None => Box::pin(std::future::pending()),
+        }
+    }
+
     /// Tick until nothing is open or the timeout runs out. A timeout is not a
     /// failed page: anything still open stays watched, so calling this again
-    /// picks up where it left off.
+    /// picks up where it left off. The timeout covers the requests as well as
+    /// the sleeps between them; a timeout of zero looks once.
     #[cfg(feature = "tokio")]
     pub async fn run(
         &mut self,
         timeout: Option<Duration>,
     ) -> Result<HashMap<String, Status>, Error> {
         let deadline = timeout.map(|limit| (self.clock)() + limit.as_secs_f64());
+        let limit = deadline.filter(|_| timeout != Some(Duration::ZERO));
         let mut settled = HashMap::new();
 
         while !self.open.is_empty() {
-            settled.extend(self.tick().await?);
+            settled.extend(self.look(limit).await?);
             if self.open.is_empty() {
                 break;
             }
-            if deadline.is_some_and(|deadline| (self.clock)() >= deadline) {
+            let left = self.left(deadline).unwrap_or(TICK);
+            if left.is_zero() {
                 break;
             }
-            match &self.sleeper {
-                Some(sleeper) => sleeper(TICK).await,
-                None => tokio::time::sleep(TICK).await,
-            }
+            self.pause(TICK.min(left)).await;
         }
         Ok(settled)
     }

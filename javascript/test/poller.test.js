@@ -34,8 +34,8 @@ class StubChannel {
     this.answer = () => new Status({ state: "queued" });
   }
 
-  async status(messageId) {
-    this.asks.push({ at: this.clock.t, messageId });
+  async status(messageId, options = {}) {
+    this.asks.push({ at: this.clock.t, messageId, timeout: options.timeout });
     return this.answer(messageId);
   }
 }
@@ -103,6 +103,40 @@ describe("the budget", () => {
     assert.ok(channel.asks.length <= POLL_BUDGET_PER_MIN * 3);
   });
 
+  test("a slow request is charged when it is made", async () => {
+    const { clock, channel, poller } = setup({ budgetPerMinute: 2 });
+    poller.watch(FIRST);
+    poller.watch(SECOND);
+    // The first request goes out at 0 and takes five seconds, so the second
+    // goes out at 5 and is still inside the minute at 61.
+    channel.answer = () => {
+      clock.t += 5;
+      return new Status({ state: "queued" });
+    };
+    await poller.tick();
+    assert.equal(channel.asks.length, 2);
+
+    channel.answer = () => new Status({ state: "queued" });
+    clock.t = 1061;
+    await poller.tick();
+    assert.equal(channel.asks.length, 3);
+  });
+
+  test("a page asked late in a slow tick waits its full turn", async () => {
+    const { clock, channel, poller } = setup();
+    poller.watch(FIRST);
+    clock.t += 1;
+    poller.watch(SECOND);
+    // Asked two seconds apart, so by the second tick only the first is due.
+    channel.answer = () => {
+      clock.t += 2;
+      return new Status({ state: "queued" });
+    };
+    await poller.tick();
+    await poller.tick();
+    assert.deepEqual(channel.asks.map((a) => a.messageId), [FIRST, SECOND, FIRST]);
+  });
+
   test("the oldest page gets the last request", async () => {
     const { clock, channel, poller } = setup({ budgetPerMinute: 1 });
     poller.watch(FIRST);
@@ -110,6 +144,33 @@ describe("the budget", () => {
     poller.watch(SECOND);
     await poller.tick();
     assert.deepEqual(channel.asks.map((a) => a.messageId), [FIRST]);
+  });
+
+  test("page 31 gets its turn while the first thirty stay open", async () => {
+    const { clock, channel, poller } = setup();
+    const ids = Array.from({ length: POLL_BUDGET_PER_MIN + 1 }, (_, i) => messageId(i));
+    for (const id of ids) {
+      poller.watch(id);
+      clock.t += 0.001;
+    }
+    const newest = ids[ids.length - 1];
+    channel.answer = (id) => new Status({ state: id === newest ? "acked" : "queued" });
+    // The first budget goes on the older thirty, the next one opens a minute on.
+    await pollsOver(clock, channel, poller, 62);
+    assert.equal(poller.lastStatus(newest)?.state, "acked");
+    assert.equal(poller.openCount, POLL_BUDGET_PER_MIN);
+  });
+
+  test("the page asked about longest ago goes next", async () => {
+    const { clock, channel, poller } = setup({ budgetPerMinute: 1 });
+    poller.watch(FIRST);
+    clock.t += 1;
+    poller.watch(SECOND);
+    for (let i = 0; i < 4; i += 1) {
+      await poller.tick();
+      clock.t += 60;
+    }
+    assert.deepEqual(channel.asks.map((a) => a.messageId), [FIRST, SECOND, FIRST, SECOND]);
   });
 
   test("both get asked about when there is room for both", async () => {
@@ -201,6 +262,46 @@ describe("settling", () => {
     assert.equal(settled.size, 0);
     assert.equal(poller.openCount, 1);
     assert.equal(poller.lastStatus(FIRST).state, "queued");
+  });
+
+  test("run does not ask again once the timeout is up", async () => {
+    const { clock, channel, poller } = setup();
+    poller.watch(FIRST);
+    channel.answer = () =>
+      new Status({ state: channel.asks.length === 1 ? "queued" : "acked" });
+    const settled = await poller.run({ timeout: 100, interval: 10 });
+    assert.equal(settled.size, 0);
+    assert.equal(poller.openCount, 1);
+    assert.equal(channel.asks.length, 1);
+    assert.ok(clock.t < 1001, `slept until ${clock.t}`);
+  });
+
+  test("a request gets no longer than the time left", async () => {
+    const { channel, poller } = setup();
+    poller.watch(FIRST);
+    await poller.run({ timeout: 5000 });
+    assert.deepEqual(channel.asks.map((a) => a.timeout), [5000, 2000]);
+  });
+
+  test("a slow request leaves no time for the next page", async () => {
+    const { clock, channel, poller } = setup();
+    poller.watch(FIRST);
+    poller.watch(SECOND);
+    channel.answer = () => {
+      clock.t += 5;
+      return new Status({ state: "queued" });
+    };
+    await poller.run({ timeout: 5000 });
+    assert.deepEqual(channel.asks.map((a) => a.messageId), [FIRST]);
+  });
+
+  test("a timeout of zero looks once", async () => {
+    const { channel, poller } = setup();
+    poller.watch(FIRST);
+    channel.answer = () => new Status({ state: "acked" });
+    const settled = await poller.run({ timeout: 0 });
+    assert.deepEqual([...settled.keys()], [FIRST]);
+    assert.equal(channel.asks[0].timeout, undefined);
   });
 
   test("watching the same page twice watches one page", () => {

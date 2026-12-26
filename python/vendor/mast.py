@@ -19,6 +19,7 @@ copied into a project that does not want a dependency. See tools/vendor.py.
 import collections
 import datetime
 import json
+import math
 import re
 import time
 import urllib.error
@@ -298,11 +299,15 @@ class Channel:
         fields = _build(body=body, title=title, **kw)
         return Sent(self._post(self.url + "/fail", fields))
 
-    def status(self, message_id):
-        """Read one message back, acknowledgement included."""
+    def status(self, message_id, timeout=None):
+        """Read one message back, acknowledgement included.
+
+        A timeout here can only shorten the channel's own. urllib applies it to
+        each wait on the socket, not to the request as a whole.
+        """
         if not is_message_id(message_id):
             raise Rejected("%r is not a message id" % message_id)
-        return Status(self._get(self._message_url(message_id)))
+        return Status(self._get(self._message_url(message_id), timeout))
 
     def check(self):
         """Prove the key works without sending anything.
@@ -355,15 +360,16 @@ class Channel:
             raise MastError("Mast answered %d, a redirect; check the channel URL" % status)
         return payload
 
-    def _get(self, url):
-        status, payload = self._request(urllib.request.Request(url))
+    def _get(self, url, timeout=None):
+        status, payload = self._request(urllib.request.Request(url), timeout)
         if status >= 300:
             raise MastError(_message(payload, "Mast answered %d" % status))
         return payload
 
-    def _request(self, request):
+    def _request(self, request, timeout=None):
+        limits = [t for t in (timeout, self.timeout) if t is not None]
         try:
-            response = self._opener.open(request, timeout=self.timeout)
+            response = self._opener.open(request, timeout=min(limits, default=None))
             with response:
                 return response.getcode(), _body(response)
         except urllib.error.HTTPError as err:
@@ -410,7 +416,7 @@ class _Watched:
     def __init__(self, message_id, at):
         self.message_id = message_id
         self.started = at
-        self.last_poll = 0.0
+        self.last_poll = -math.inf
         self.status = None
 
     def due(self, now):
@@ -424,11 +430,12 @@ class _Watched:
 class Poller:
     """Watches open pages on one channel and stops when they settle.
 
-    Several pages at once share the channel's poll budget, so the oldest is
-    asked about first when there is not enough of it to go round: the page that
-    has been waiting longest is the one somebody is still waiting on. A 429
-    backs the whole channel off rather than the one page, because the limit
-    belongs to the key.
+    Several pages at once share the channel's poll budget. When there is not
+    enough of it to go round, a page nobody has asked about yet goes first,
+    then the one asked about longest ago, and the oldest wins a tie. Going by
+    age alone would let the first few pages spend every minute's budget and
+    never reach the rest. A 429 backs the whole channel off rather than the one
+    page, because the limit belongs to the key.
     """
 
     def __init__(self, channel, budget_per_min=POLL_BUDGET_PER_MIN,
@@ -457,19 +464,29 @@ class Poller:
 
     def tick(self):
         """Ask about whatever is due and affordable. Returns what settled."""
+        return self._look(None)
+
+    def _look(self, deadline):
+        """One tick, in which no request starts at or waits past the deadline."""
         now = self._clock()
         settled = {}
         if now < self._paused_until:
             return settled
 
         due = [w for w in self._open.values() if w.due(now)]
-        due.sort(key=lambda w: w.started)
+        due.sort(key=lambda w: (w.last_poll, w.started))
         for watched in due:
+            limit = {}
+            if deadline is not None:
+                left = deadline - self._clock()
+                if left <= 0:
+                    break
+                limit["timeout"] = left
             if not self._budget.take():
                 break
-            watched.last_poll = now
+            watched.last_poll = self._clock()
             try:
-                status = self.channel.status(watched.message_id)
+                status = self.channel.status(watched.message_id, **limit)
             except RateLimited as err:
                 self._paused_until = self._clock() + err.retry_after
                 break
@@ -495,17 +512,23 @@ class Poller:
 
         Returns the statuses that settled. A timeout is not a failure and
         anything still open stays watched, so calling run() again picks up
-        where this one left off.
+        where this one left off. The timeout covers the requests as well as
+        the sleeps between them; a timeout of 0 looks once.
         """
         deadline = None if timeout is None else self._clock() + timeout
+        once = timeout is not None and timeout <= 0
         settled = {}
         while self._open:
-            settled.update(self.tick())
+            settled.update(self._look(None if once else deadline))
             if not self._open:
                 break
-            if deadline is not None and self._clock() >= deadline:
-                break
-            self._sleep(interval)
+            pause = interval
+            if deadline is not None:
+                left = deadline - self._clock()
+                if left <= 0:
+                    break
+                pause = min(interval, left)
+            self._sleep(pause)
         return settled
 
 
@@ -585,6 +608,10 @@ def _secs(name, value, low, high):
 def _body(response):
     try:
         raw = response.read()
+    except TimeoutError:
+        # Reading this as an empty body would make a blank status out of a page
+        # nobody heard about.
+        raise Unreachable("Mast did not answer in time")
     except OSError:
         return {}
     if not raw:

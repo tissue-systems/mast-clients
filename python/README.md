@@ -58,9 +58,10 @@ mast.fail(body="pg_dump exit 1")     # flatline now, do not wait out the grace w
 ## Several pages at once
 
 `Poller` watches more than one page on the same channel and keeps inside its request budget: 30 a
-minute, half of what the key is allowed, so polling cannot starve the sends. Pages are asked
-about oldest first when there is not enough budget to go round, and a 429 backs the whole channel
-off rather than the one page.
+minute, half of what the key is allowed, so polling cannot starve the sends. When there is not
+enough budget to go round, a page that has not been asked about yet goes first, then the one asked
+about longest ago, so every page gets its turn. A 429 backs the whole channel off rather than the
+one page.
 
 ```python
 from mast_pager import Poller
@@ -71,6 +72,10 @@ watch.watch(second.id)
 for message_id, status in watch.run(timeout=600).items():
     print(message_id, status.state, status.acked_by)
 ```
+
+A request gets the time that is left as its socket timeout, and the sleeps stop at the deadline. A
+timeout of 0 looks once. Whatever is still open stays watched, so calling `run()` again picks up where it
+left off.
 
 ## Errors
 

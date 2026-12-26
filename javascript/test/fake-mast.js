@@ -18,6 +18,7 @@ export class FakeMast {
     this.rateLimited = false;
     this.retryAfter = null;
     this.redirect = false;
+    this.stalled = false;
     this.message = {
       id: MESSAGE_ID,
       state: "queued",
@@ -61,6 +62,12 @@ export class FakeMast {
     if (this.redirect) {
       res.writeHead(302, { location: "https://elsewhere.example/" });
       res.end();
+      return;
+    }
+    if (this.stalled) {
+      // Headers and the start of a body, and then nothing.
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"id":');
       return;
     }
     if (this.rateLimited) {

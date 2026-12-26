@@ -43,9 +43,9 @@ things that are wrong the first time everybody writes them:
   message and does not fire it, and most senders are not reachable from the
   internet anyway. Polling costs requests against the channel's 60 a minute,
   shared with sends, so each client spends at most half of that, slows the ladder
-  down as a page ages (3s, then 10s, then 30s), asks about the oldest page first
-  when the budget runs short, and backs off the whole channel on a 429 because
-  the limit belongs to the key.
+  down as a page ages (3s, then 10s, then 30s), asks about the page it has left
+  longest when the budget runs short, and backs off the whole channel on a 429
+  because the limit belongs to the key.
 
 One more thing every client does the same way: a 5xx is never reported as a
 refused send. It does not prove the message was not stored, so retrying blind

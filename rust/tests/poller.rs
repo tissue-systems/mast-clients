@@ -3,8 +3,8 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mast::{Channel, Error, Poller};
-use support::{channel, error_body, message_id, rate_limited, Clock, Stub};
+use mast::{Channel, Error, Poller, POLL_BUDGET_PER_MINUTE};
+use support::{channel, error_body, message_id, rate_limited, Clock, Scripted, Stub};
 
 const QUEUED: &str = r#"{"id":"mm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"queued"}"#;
 const ACKED: &str =
@@ -148,6 +148,60 @@ async fn asks_about_the_oldest_page_first_when_the_budget_is_short() {
 }
 
 #[tokio::test]
+async fn page_31_gets_its_turn_while_the_first_thirty_stay_open() {
+    let ids: Vec<String> = (0..=POLL_BUDGET_PER_MINUTE)
+        .map(|n| format!("mm_{n:032x}"))
+        .collect();
+    let newest = ids[POLL_BUDGET_PER_MINUTE].clone();
+    let acked = newest.clone();
+    let transport = Scripted::new(move |request| {
+        let body = if request.url.ends_with(&acked) {
+            ACKED
+        } else {
+            QUEUED
+        };
+        Some(support::json(200, body))
+    });
+    let channel = transport.channel();
+    let clock = Clock::new();
+    let mut poller = watching(&channel, &clock);
+    for id in &ids {
+        poller.watch(id).unwrap();
+        clock.advance(0.001);
+    }
+
+    // The first budget goes on the older thirty, the next one opens a minute
+    // on.
+    for _ in 0..62 {
+        poller.tick().await.unwrap();
+        clock.advance(1.0);
+    }
+    assert_eq!(transport.asks(&newest), 1);
+    assert!(poller.last(&newest).unwrap().acknowledged());
+    assert_eq!(poller.open_count(), POLL_BUDGET_PER_MINUTE);
+}
+
+#[tokio::test]
+async fn the_page_asked_about_longest_ago_goes_next() {
+    let stub = Stub::answering(200, QUEUED);
+    let channel = channel(&stub);
+    let clock = Clock::new();
+    let mut poller = watching(&channel, &clock).with_budget(1);
+    let (first, second) = (message_id('a'), message_id('b'));
+    poller.watch(&first).unwrap();
+    clock.advance(1.0);
+    poller.watch(&second).unwrap();
+
+    for _ in 0..4 {
+        poller.tick().await.unwrap();
+        clock.advance(60.0);
+    }
+    let urls = stub.urls();
+    let turns: Vec<bool> = urls.iter().map(|url| url.ends_with(&first)).collect();
+    assert_eq!(turns, [true, false, true, false]);
+}
+
+#[tokio::test]
 async fn the_budget_is_a_sliding_window() {
     // A token bucket would hand back its whole depth the moment it refilled,
     // which is how a limiter set at half the channel's allowance ends up
@@ -170,6 +224,52 @@ async fn the_budget_is_a_sliding_window() {
     clock.advance(55.0);
     poller.tick().await.unwrap();
     assert_eq!(stub.count(), 3, "only the oldest spend has aged out");
+}
+
+#[tokio::test]
+async fn a_slow_request_is_charged_when_it_is_made() {
+    let clock = Clock::new();
+    let slow = clock.clone();
+    let transport = Scripted::new(move |_| {
+        if slow.now() < 10.0 {
+            slow.advance(5.0);
+        }
+        Some(support::json(200, QUEUED))
+    });
+    let channel = transport.channel();
+    let mut poller = watching(&channel, &clock).with_budget(2);
+    poller.watch(&message_id('a')).unwrap();
+    poller.watch(&message_id('b')).unwrap();
+
+    // The first request goes out at 0 and takes five seconds, so the second
+    // goes out at 5 and is still inside the minute at 61.
+    poller.tick().await.unwrap();
+    assert_eq!(transport.count(), 2);
+
+    clock.advance(61.0 - clock.now());
+    poller.tick().await.unwrap();
+    assert_eq!(transport.count(), 3);
+}
+
+#[tokio::test]
+async fn a_page_asked_late_in_a_slow_tick_waits_its_full_turn() {
+    let clock = Clock::new();
+    let slow = clock.clone();
+    let transport = Scripted::new(move |_| {
+        slow.advance(2.0);
+        Some(support::json(200, QUEUED))
+    });
+    let channel = transport.channel();
+    let mut poller = watching(&channel, &clock);
+    poller.watch(&message_id('a')).unwrap();
+    clock.advance(1.0);
+    poller.watch(&message_id('b')).unwrap();
+
+    // Asked two seconds apart, so by the second tick only the first is due.
+    poller.tick().await.unwrap();
+    poller.tick().await.unwrap();
+    assert_eq!(transport.asks(&message_id('a')), 2);
+    assert_eq!(transport.asks(&message_id('b')), 1);
 }
 
 #[tokio::test]
@@ -284,6 +384,44 @@ async fn a_timeout_leaves_the_page_watched() {
         stub.count() > before,
         "and the watch picks up where it left off"
     );
+}
+
+#[tokio::test]
+async fn run_does_not_ask_again_once_the_timeout_is_up() {
+    let stub = Stub::new();
+    stub.queue(support::json(200, QUEUED));
+    stub.queue(support::json(200, ACKED));
+    let channel = channel(&stub);
+    let clock = Clock::new();
+    let mut poller = watching(&channel, &clock);
+    poller.watch(&message_id('a')).unwrap();
+
+    // The page comes due again at three seconds, half a second too late.
+    let settled = poller.run(Some(Duration::from_millis(2500))).await.unwrap();
+    assert!(settled.is_empty());
+    assert_eq!(poller.open_count(), 1);
+    assert_eq!(stub.count(), 1);
+    assert_eq!(clock.now(), 2.5, "the last sleep stops at the deadline");
+}
+
+#[tokio::test]
+async fn a_request_that_hangs_is_cut_off_at_the_deadline() {
+    let transport = Scripted::new(|_| None);
+    let channel = transport.channel();
+    let clock = Clock::new();
+    let mut poller = watching(&channel, &clock);
+    poller.watch(&message_id('a')).unwrap();
+    poller.watch(&message_id('b')).unwrap();
+
+    let run = poller.run(Some(Duration::from_secs(5)));
+    let settled = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("run waited on the request past its own deadline")
+        .unwrap();
+    assert!(settled.is_empty());
+    assert_eq!(poller.open_count(), 2);
+    assert_eq!(transport.count(), 1, "no time is left for the other page");
+    assert_eq!(clock.now(), 5.0);
 }
 
 #[tokio::test]
