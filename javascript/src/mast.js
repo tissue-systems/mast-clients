@@ -280,6 +280,7 @@ export class Channel {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeout);
     let response;
+    let payload;
     try {
       response = await this._fetch(url, {
         ...init,
@@ -288,6 +289,9 @@ export class Channel {
         // whoever answered.
         redirect: "manual",
       });
+      // fetch resolves on the headers, and the body can still stall after them,
+      // so the timer runs until the body is in.
+      payload = await readJson(response, controller.signal);
     } catch (err) {
       if (err?.name === "AbortError") throw new Unreachable("Mast did not answer in time");
       throw new Unreachable(`Could not reach Mast: ${err?.message ?? err}`);
@@ -299,7 +303,6 @@ export class Channel {
       throw new Unreachable("Mast answered with a redirect, which is not followed");
     }
 
-    const payload = await readJson(response);
     if (response.status === 429) {
       throw new RateLimited(retryAfter(response.headers.get("retry-after")));
     }
@@ -520,11 +523,12 @@ function seconds(name, value, [low, high]) {
   return parsed;
 }
 
-async function readJson(response) {
+async function readJson(response, signal) {
   try {
     const payload = await response.json();
     return payload && typeof payload === "object" ? payload : {};
-  } catch {
+  } catch (err) {
+    if (signal.aborted) throw err;
     // A proxy in front of a self-hosted edge can answer with something that is
     // not JSON at all.
     return {};

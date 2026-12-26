@@ -20,6 +20,7 @@ beforeEach(() => {
   mast.polls.length = 0;
   mast.rateLimited = false;
   mast.redirect = false;
+  mast.stalled = false;
   mast.message = {
     id: MESSAGE_ID,
     state: "queued",
@@ -116,5 +117,12 @@ describe("transport", () => {
   test("a host that is not listening is unreachable, not a bad key", async () => {
     const dead = new Channel(`http://127.0.0.1:1/m/${channel.key}`, { timeout: 2000 });
     await assert.rejects(() => dead.send({ body: "a" }), Unreachable);
+  });
+
+  test("a body that stalls after the headers runs out of time", { timeout: 5000 }, async () => {
+    mast.stalled = true;
+    const slow = new Channel(mast.url(), { timeout: 50 });
+    await assert.rejects(() => slow.status(MESSAGE_ID), Unreachable);
+    await assert.rejects(() => slow.send({ body: "a" }), Unreachable);
   });
 });
