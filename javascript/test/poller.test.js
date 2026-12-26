@@ -103,6 +103,40 @@ describe("the budget", () => {
     assert.ok(channel.asks.length <= POLL_BUDGET_PER_MIN * 3);
   });
 
+  test("a slow request is charged when it is made", async () => {
+    const { clock, channel, poller } = setup({ budgetPerMinute: 2 });
+    poller.watch(FIRST);
+    poller.watch(SECOND);
+    // The first request goes out at 0 and takes five seconds, so the second
+    // goes out at 5 and is still inside the minute at 61.
+    channel.answer = () => {
+      clock.t += 5;
+      return new Status({ state: "queued" });
+    };
+    await poller.tick();
+    assert.equal(channel.asks.length, 2);
+
+    channel.answer = () => new Status({ state: "queued" });
+    clock.t = 1061;
+    await poller.tick();
+    assert.equal(channel.asks.length, 3);
+  });
+
+  test("a page asked late in a slow tick waits its full turn", async () => {
+    const { clock, channel, poller } = setup();
+    poller.watch(FIRST);
+    clock.t += 1;
+    poller.watch(SECOND);
+    // Asked two seconds apart, so by the second tick only the first is due.
+    channel.answer = () => {
+      clock.t += 2;
+      return new Status({ state: "queued" });
+    };
+    await poller.tick();
+    await poller.tick();
+    assert.deepEqual(channel.asks.map((a) => a.messageId), [FIRST, SECOND, FIRST]);
+  });
+
   test("the oldest page gets the last request", async () => {
     const { clock, channel, poller } = setup({ budgetPerMinute: 1 });
     poller.watch(FIRST);

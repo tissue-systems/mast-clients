@@ -25,9 +25,12 @@ class StubChannel:
         self.asked = []
         self.answers = {}
         self.raise_next = None
+        self.on_ask = None
 
     def status(self, message_id):
         self.asked.append(message_id)
+        if self.on_ask is not None:
+            self.on_ask()
         if self.raise_next is not None:
             err, self.raise_next = self.raise_next, None
             raise err
@@ -108,6 +111,32 @@ class Budget(unittest.TestCase):
         self.clock.advance(31)
         poller.tick()
         self.assertEqual(len(self.channel.asked), 2)
+
+    def test_a_slow_request_is_charged_when_it_is_made(self):
+        poller = Poller(self.channel, budget_per_min=2, clock=self.clock,
+                        sleep=lambda s: None)
+        poller.watch(FIRST)
+        poller.watch(SECOND)
+        # The first request goes out at 0 and takes five seconds, so the second
+        # goes out at 5 and is still inside the minute at 61.
+        self.channel.on_ask = lambda: self.clock.advance(5)
+        poller.tick()
+        self.assertEqual(len(self.channel.asked), 2)
+
+        self.channel.on_ask = None
+        self.clock.t = 1061.0
+        poller.tick()
+        self.assertEqual(len(self.channel.asked), 3)
+
+    def test_a_page_asked_late_in_a_slow_tick_waits_its_full_turn(self):
+        self.poller.watch(FIRST)
+        self.clock.advance(1)
+        self.poller.watch(SECOND)
+        # Asked two seconds apart, so by the second tick only the first is due.
+        self.channel.on_ask = lambda: self.clock.advance(2)
+        self.poller.tick()
+        self.poller.tick()
+        self.assertEqual(self.channel.asked, [FIRST, SECOND, FIRST])
 
     def test_the_oldest_page_gets_the_last_token(self):
         # Two pages, one token. The one that has been waiting longest is the

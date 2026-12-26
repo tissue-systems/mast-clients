@@ -467,7 +467,7 @@ class Poller:
         for watched in due:
             if not self._budget.take():
                 break
-            watched.last_poll = now
+            watched.last_poll = self._clock()
             try:
                 status = self.channel.status(watched.message_id)
             except RateLimited as err:

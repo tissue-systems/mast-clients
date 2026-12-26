@@ -86,6 +86,52 @@ impl Transport for Stub {
     }
 }
 
+type Answer = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
+
+/// A transport that works its answer out from the request, for a test that
+/// needs the clock to move while Mast is thinking or one page to answer
+/// differently from the rest. `None` is a request that never comes back.
+pub struct Scripted {
+    answer: Answer,
+    seen: Mutex<Vec<Request>>,
+}
+
+impl Scripted {
+    pub fn new(
+        answer: impl Fn(&Request) -> Option<Response> + Send + Sync + 'static,
+    ) -> Arc<Scripted> {
+        Arc::new(Scripted {
+            answer: Box::new(answer),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn channel(self: &Arc<Self>) -> Channel {
+        Channel::with_transport(URL, self.clone()).expect("the test URL parses")
+    }
+
+    pub fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    /// How many times one page was asked about.
+    pub fn asks(&self, message_id: &str) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().filter(|r| r.url.ends_with(message_id)).count()
+    }
+}
+
+impl Transport for Scripted {
+    fn execute(&self, request: Request) -> BoxFuture<'_, Result<Response, Error>> {
+        let reply = (self.answer)(&request);
+        self.seen.lock().unwrap().push(request);
+        match reply {
+            Some(reply) => Box::pin(async move { Ok(reply) }),
+            None => Box::pin(std::future::pending()),
+        }
+    }
+}
+
 pub fn json(status: u16, body: &str) -> Response {
     Response {
         status,

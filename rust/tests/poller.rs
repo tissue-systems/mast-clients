@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mast::{Channel, Error, Poller};
-use support::{channel, error_body, message_id, rate_limited, Clock, Stub};
+use support::{channel, error_body, message_id, rate_limited, Clock, Scripted, Stub};
 
 const QUEUED: &str = r#"{"id":"mm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"queued"}"#;
 const ACKED: &str =
@@ -170,6 +170,52 @@ async fn the_budget_is_a_sliding_window() {
     clock.advance(55.0);
     poller.tick().await.unwrap();
     assert_eq!(stub.count(), 3, "only the oldest spend has aged out");
+}
+
+#[tokio::test]
+async fn a_slow_request_is_charged_when_it_is_made() {
+    let clock = Clock::new();
+    let slow = clock.clone();
+    let transport = Scripted::new(move |_| {
+        if slow.now() < 10.0 {
+            slow.advance(5.0);
+        }
+        Some(support::json(200, QUEUED))
+    });
+    let channel = transport.channel();
+    let mut poller = watching(&channel, &clock).with_budget(2);
+    poller.watch(&message_id('a')).unwrap();
+    poller.watch(&message_id('b')).unwrap();
+
+    // The first request goes out at 0 and takes five seconds, so the second
+    // goes out at 5 and is still inside the minute at 61.
+    poller.tick().await.unwrap();
+    assert_eq!(transport.count(), 2);
+
+    clock.advance(61.0 - clock.now());
+    poller.tick().await.unwrap();
+    assert_eq!(transport.count(), 3);
+}
+
+#[tokio::test]
+async fn a_page_asked_late_in_a_slow_tick_waits_its_full_turn() {
+    let clock = Clock::new();
+    let slow = clock.clone();
+    let transport = Scripted::new(move |_| {
+        slow.advance(2.0);
+        Some(support::json(200, QUEUED))
+    });
+    let channel = transport.channel();
+    let mut poller = watching(&channel, &clock);
+    poller.watch(&message_id('a')).unwrap();
+    clock.advance(1.0);
+    poller.watch(&message_id('b')).unwrap();
+
+    // Asked two seconds apart, so by the second tick only the first is due.
+    poller.tick().await.unwrap();
+    poller.tick().await.unwrap();
+    assert_eq!(transport.asks(&message_id('a')), 2);
+    assert_eq!(transport.asks(&message_id('b')), 1);
 }
 
 #[tokio::test]

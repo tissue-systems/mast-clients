@@ -114,10 +114,13 @@ func (p *Poller) Tick(ctx context.Context) (map[string]Status, error) {
 	sort.Slice(due, func(i, j int) bool { return due[i].started.Before(due[j].started) })
 
 	for _, page := range due {
-		if !p.take(at) {
+		// The requests before this one took time, so each is charged when it
+		// is made and not when the tick began.
+		asked := p.now()
+		if !p.take(asked) {
 			break
 		}
-		page.lastPoll = at
+		page.lastPoll = asked
 		status, err := p.channel.Status(ctx, page.messageID)
 		if err != nil {
 			var limited *RateLimited

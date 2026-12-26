@@ -143,6 +143,65 @@ func TestTheWindowRollsSoTheNextMinuteIsNotStarved(t *testing.T) {
 	}
 }
 
+func TestASlowRequestIsChargedWhenItIsMade(t *testing.T) {
+	clock, channel, poller := stubbed(t)
+	poller.Budget = 2
+	started := clock.at
+	for i := 0; i < 2; i++ {
+		if err := poller.Watch(nthMessageID(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The first request goes out at 0 and takes five seconds, so the second
+	// goes out at 5 and is still inside the minute at 61.
+	channel.answer = func(string) (Status, error) {
+		clock.at = clock.at.Add(5 * time.Second)
+		return Status{State: "queued"}, nil
+	}
+	if _, err := poller.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(channel.asks) != 2 {
+		t.Fatalf("asked %d times, want both pages", len(channel.asks))
+	}
+
+	channel.answer = nil
+	clock.at = started.Add(61 * time.Second)
+	if _, err := poller.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(channel.asks) != 3 {
+		t.Errorf("asked %d times by 61s, want 3: one request has aged out of the minute", len(channel.asks))
+	}
+}
+
+func TestAPageAskedLateInASlowTickWaitsItsFullTurn(t *testing.T) {
+	clock, channel, poller := stubbed(t)
+	first, second := nthMessageID(1), nthMessageID(2)
+	if err := poller.Watch(first); err != nil {
+		t.Fatal(err)
+	}
+	clock.at = clock.at.Add(time.Second)
+	if err := poller.Watch(second); err != nil {
+		t.Fatal(err)
+	}
+
+	// Asked two seconds apart, so by the second tick only the first is due.
+	channel.answer = func(string) (Status, error) {
+		clock.at = clock.at.Add(2 * time.Second)
+		return Status{State: "queued"}, nil
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := poller.Tick(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(channel.asks) != 3 || channel.asks[2].messageID != first {
+		t.Errorf("asked about %v, want the first page alone the second time", channel.asks)
+	}
+}
+
 func TestTheOldestPageGetsTheLastRequest(t *testing.T) {
 	clock, channel, poller := stubbed(t)
 	poller.Budget = 1

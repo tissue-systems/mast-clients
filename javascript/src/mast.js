@@ -397,7 +397,7 @@ export class Poller {
 
     for (const watched of due) {
       if (!this._budget.take()) break;
-      watched.lastPoll = at;
+      watched.lastPoll = this._now();
       let status;
       try {
         status = await this.channel.status(watched.messageId);

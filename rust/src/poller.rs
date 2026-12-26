@@ -137,11 +137,14 @@ impl<'a> Poller<'a> {
         due.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         for (message_id, _) in due {
-            if !self.take(at) {
+            // The requests before this one took time, so each is charged when
+            // it is made and not when the tick began.
+            let asked = (self.clock)();
+            if !self.take(asked) {
                 break;
             }
             if let Some(page) = self.open.get_mut(&message_id) {
-                page.last_poll = at;
+                page.last_poll = asked;
             }
 
             match self.channel.status(&message_id).await {
