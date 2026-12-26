@@ -101,6 +101,10 @@ half the channel's budget is always left for sending. When several pages are
 open and the budget runs short, the oldest is asked about first. A 429 backs off
 the whole channel, because the limit belongs to the key.
 
+The timeout covers the requests as well as the sleeps between them, and a
+timeout of 0 looks once. Whatever is still open stays watched, so calling
+`run()` again picks up where it left off.
+
 ## Errors
 
 Everything thrown extends `MastError`.

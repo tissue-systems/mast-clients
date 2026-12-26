@@ -214,9 +214,11 @@ export class Channel {
     return new Sent(await this._post(`${this.url}/fail`, fields(message)));
   }
 
-  async status(messageId) {
+  // A timeout in the options can only shorten the channel's own.
+  async status(messageId, options = {}) {
     if (!isMessageId(messageId)) throw new Rejected(`${messageId} is not a message id`);
-    return new Status(await this._get(this._messageUrl(messageId)));
+    const timeout = Math.min(options.timeout ?? this.timeout, this.timeout);
+    return new Status(await this._get(this._messageUrl(messageId), timeout));
   }
 
   // Prove the key works without sending anything. The status route resolves
@@ -270,15 +272,15 @@ export class Channel {
     return payload;
   }
 
-  async _get(url) {
-    const { status, payload } = await this._request(url, { method: "GET" });
+  async _get(url, timeout) {
+    const { status, payload } = await this._request(url, { method: "GET" }, timeout);
     if (status >= 300) throw new MastError(errorMessage(payload, `Mast answered ${status}`));
     return payload;
   }
 
-  async _request(url, init) {
+  async _request(url, init, timeout = this.timeout) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeout);
+    const timer = setTimeout(() => controller.abort(), timeout);
     let response;
     let payload;
     try {
@@ -388,6 +390,11 @@ export class Poller {
 
   // Ask about whatever is due and affordable. Returns what settled.
   async tick() {
+    return this._look(null);
+  }
+
+  // One tick, in which no request starts at or runs past the deadline.
+  async _look(deadline) {
     const settled = new Map();
     const at = this._now();
     if (at < this._pausedUntil) return settled;
@@ -396,11 +403,16 @@ export class Poller {
     due.sort((a, b) => a.started - b.started);
 
     for (const watched of due) {
+      const left = deadline === null ? null : deadline - this._now();
+      if (left !== null && left <= 0) break;
       if (!this._budget.take()) break;
       watched.lastPoll = this._now();
       let status;
       try {
-        status = await this.channel.status(watched.messageId);
+        status = await this.channel.status(
+          watched.messageId,
+          left === null ? {} : { timeout: left * 1000 },
+        );
       } catch (err) {
         if (err instanceof RateLimited) {
           this._pausedUntil = this._now() + err.retryAfter;
@@ -427,17 +439,22 @@ export class Poller {
 
   // Tick until nothing is open or the timeout runs out. A timeout is not a
   // failure and anything still open stays watched, so calling run() again picks
-  // up where this left off.
+  // up where this left off. The timeout covers the requests as well as the
+  // sleeps between them; a timeout of 0 looks once.
   async run(options = {}) {
     const interval = options.interval ?? 1;
     const deadline =
       options.timeout === undefined ? null : this._now() + options.timeout / 1000;
+    const once = options.timeout <= 0;
     const settled = new Map();
     while (this._open.size) {
-      for (const [id, status] of await this.tick()) settled.set(id, status);
+      for (const [id, status] of await this._look(once ? null : deadline)) {
+        settled.set(id, status);
+      }
       if (this._open.size === 0) break;
-      if (deadline !== null && this._now() >= deadline) break;
-      await this._sleep(interval * 1000);
+      const left = deadline === null ? Infinity : deadline - this._now();
+      if (left <= 0) break;
+      await this._sleep(Math.min(interval, left) * 1000);
     }
     return settled;
   }

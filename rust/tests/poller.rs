@@ -333,6 +333,44 @@ async fn a_timeout_leaves_the_page_watched() {
 }
 
 #[tokio::test]
+async fn run_does_not_ask_again_once_the_timeout_is_up() {
+    let stub = Stub::new();
+    stub.queue(support::json(200, QUEUED));
+    stub.queue(support::json(200, ACKED));
+    let channel = channel(&stub);
+    let clock = Clock::new();
+    let mut poller = watching(&channel, &clock);
+    poller.watch(&message_id('a')).unwrap();
+
+    // The page comes due again at three seconds, half a second too late.
+    let settled = poller.run(Some(Duration::from_millis(2500))).await.unwrap();
+    assert!(settled.is_empty());
+    assert_eq!(poller.open_count(), 1);
+    assert_eq!(stub.count(), 1);
+    assert_eq!(clock.now(), 2.5, "the last sleep stops at the deadline");
+}
+
+#[tokio::test]
+async fn a_request_that_hangs_is_cut_off_at_the_deadline() {
+    let transport = Scripted::new(|_| None);
+    let channel = transport.channel();
+    let clock = Clock::new();
+    let mut poller = watching(&channel, &clock);
+    poller.watch(&message_id('a')).unwrap();
+    poller.watch(&message_id('b')).unwrap();
+
+    let run = poller.run(Some(Duration::from_secs(5)));
+    let settled = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("run waited on the request past its own deadline")
+        .unwrap();
+    assert!(settled.is_empty());
+    assert_eq!(poller.open_count(), 2);
+    assert_eq!(transport.count(), 1, "no time is left for the other page");
+    assert_eq!(clock.now(), 5.0);
+}
+
+#[tokio::test]
 async fn wait_hands_back_the_acknowledgement() {
     let stub = Stub::answering(200, ACKED);
     let status = channel(&stub)

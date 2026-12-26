@@ -114,8 +114,9 @@ channel's budget is always left for sending. When several pages are open and the
 budget runs short, the oldest is asked about first. A 429 backs off the whole
 channel, because the limit belongs to the key.
 
-A timeout is not a failed page: whatever is still open stays watched, so calling
-`run` again picks up where it left off.
+The timeout covers the requests as well as the sleeps between them, and a
+timeout of zero looks once. Running out of time is not a failed page: whatever
+is still open stays watched, so calling `run` again picks up where it left off.
 
 ## Errors
 

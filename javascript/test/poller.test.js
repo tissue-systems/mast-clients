@@ -34,8 +34,8 @@ class StubChannel {
     this.answer = () => new Status({ state: "queued" });
   }
 
-  async status(messageId) {
-    this.asks.push({ at: this.clock.t, messageId });
+  async status(messageId, options = {}) {
+    this.asks.push({ at: this.clock.t, messageId, timeout: options.timeout });
     return this.answer(messageId);
   }
 }
@@ -235,6 +235,46 @@ describe("settling", () => {
     assert.equal(settled.size, 0);
     assert.equal(poller.openCount, 1);
     assert.equal(poller.lastStatus(FIRST).state, "queued");
+  });
+
+  test("run does not ask again once the timeout is up", async () => {
+    const { clock, channel, poller } = setup();
+    poller.watch(FIRST);
+    channel.answer = () =>
+      new Status({ state: channel.asks.length === 1 ? "queued" : "acked" });
+    const settled = await poller.run({ timeout: 100, interval: 10 });
+    assert.equal(settled.size, 0);
+    assert.equal(poller.openCount, 1);
+    assert.equal(channel.asks.length, 1);
+    assert.ok(clock.t < 1001, `slept until ${clock.t}`);
+  });
+
+  test("a request gets no longer than the time left", async () => {
+    const { channel, poller } = setup();
+    poller.watch(FIRST);
+    await poller.run({ timeout: 5000 });
+    assert.deepEqual(channel.asks.map((a) => a.timeout), [5000, 2000]);
+  });
+
+  test("a slow request leaves no time for the next page", async () => {
+    const { clock, channel, poller } = setup();
+    poller.watch(FIRST);
+    poller.watch(SECOND);
+    channel.answer = () => {
+      clock.t += 5;
+      return new Status({ state: "queued" });
+    };
+    await poller.run({ timeout: 5000 });
+    assert.deepEqual(channel.asks.map((a) => a.messageId), [FIRST]);
+  });
+
+  test("a timeout of zero looks once", async () => {
+    const { channel, poller } = setup();
+    poller.watch(FIRST);
+    channel.answer = () => new Status({ state: "acked" });
+    const settled = await poller.run({ timeout: 0 });
+    assert.deepEqual([...settled.keys()], [FIRST]);
+    assert.equal(channel.asks[0].timeout, undefined);
   });
 
   test("watching the same page twice watches one page", () => {

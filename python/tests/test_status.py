@@ -1,6 +1,13 @@
 import unittest
 
-from mast_pager import Channel, MastError, Rejected, UnknownChannel, UnknownMessage
+from mast_pager import (
+    Channel,
+    MastError,
+    Rejected,
+    UnknownChannel,
+    UnknownMessage,
+    Unreachable,
+)
 
 from .fake_mast import MESSAGE_ID, OTHER_KEY, FakeMast
 
@@ -93,6 +100,37 @@ class Transport(unittest.TestCase):
         channel = Channel("http://127.0.0.1:1/" + "mk_" + "1c9f" * 10)
         with self.assertRaises(MastError):
             channel.send(body="x")
+
+    def test_a_status_read_can_be_given_less_time_than_the_channel(self):
+        opener = StalledBody()
+        channel = Channel("mk_" + "1c9f" * 10, timeout=10, opener=opener)
+        for timeout in (2, 60, None):
+            with self.assertRaises(Unreachable):
+                channel.status(MESSAGE_ID, timeout=timeout)
+        self.assertEqual(opener.timeouts, [2, 10, 10])
+
+
+class StalledBody:
+    """An opener whose answer has headers and then runs out of time."""
+
+    def __init__(self):
+        self.timeouts = []
+
+    def open(self, request, timeout=None):
+        self.timeouts.append(timeout)
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def getcode(self):
+        return 200
+
+    def read(self):
+        raise TimeoutError("timed out")
 
 
 if __name__ == "__main__":

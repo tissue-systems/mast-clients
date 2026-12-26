@@ -72,6 +72,10 @@ for message_id, status in watch.run(timeout=600).items():
     print(message_id, status.state, status.acked_by)
 ```
 
+A request gets the time that is left as its socket timeout, and the sleeps stop at the deadline. A
+timeout of 0 looks once. Whatever is still open stays watched, so calling `run()` again picks up where it
+left off.
+
 ## Errors
 
 Everything raises `MastError` or a subclass: `UnknownChannel` (the key does not resolve, which

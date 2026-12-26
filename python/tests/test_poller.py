@@ -23,12 +23,14 @@ class StubChannel:
 
     def __init__(self):
         self.asked = []
+        self.timeouts = []
         self.answers = {}
         self.raise_next = None
         self.on_ask = None
 
-    def status(self, message_id):
+    def status(self, message_id, timeout=None):
         self.asked.append(message_id)
+        self.timeouts.append(timeout)
         if self.on_ask is not None:
             self.on_ask()
         if self.raise_next is not None:
@@ -227,6 +229,40 @@ class Settling(unittest.TestCase):
         self.assertEqual(settled, {})
         self.assertEqual(poller.open_count, 1)
         self.assertTrue(sleeps)
+
+    def timed(self):
+        poller = Poller(self.channel, clock=self.clock, sleep=self.clock.advance)
+        poller.watch(FIRST)
+        return poller
+
+    def test_run_does_not_ask_again_once_the_timeout_is_up(self):
+        poller = self.timed()
+
+        def ack_the_second():
+            if len(self.channel.asked) == 2:
+                self.channel.answers[FIRST] = {"id": FIRST, "state": "acked"}
+
+        self.channel.on_ask = ack_the_second
+        self.assertEqual(poller.run(timeout=0.1, interval=10), {})
+        self.assertEqual(poller.open_count, 1)
+        self.assertEqual(self.channel.asked, [FIRST])
+        self.assertLess(self.clock.t, 1001)
+
+    def test_a_request_gets_no_longer_than_the_time_left(self):
+        self.timed().run(timeout=5)
+        self.assertEqual(self.channel.timeouts, [5, 2])
+
+    def test_a_slow_request_leaves_no_time_for_the_next_page(self):
+        poller = self.timed()
+        poller.watch(SECOND)
+        self.channel.on_ask = lambda: self.clock.advance(5)
+        poller.run(timeout=5)
+        self.assertEqual(self.channel.asked, [FIRST])
+
+    def test_a_timeout_of_zero_looks_once(self):
+        self.channel.answers[FIRST] = {"id": FIRST, "state": "acked"}
+        self.assertEqual(list(self.timed().run(timeout=0)), [FIRST])
+        self.assertEqual(self.channel.timeouts, [None])
 
     def test_watching_the_same_page_twice_is_one_page(self):
         self.poller.watch(FIRST)

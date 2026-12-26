@@ -125,4 +125,9 @@ describe("transport", () => {
     await assert.rejects(() => slow.status(MESSAGE_ID), Unreachable);
     await assert.rejects(() => slow.send({ body: "a" }), Unreachable);
   });
+
+  test("a status read can be given less time than the channel", { timeout: 5000 }, async () => {
+    mast.stalled = true;
+    await assert.rejects(() => channel.status(MESSAGE_ID, { timeout: 50 }), Unreachable);
+  });
 });
