@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -220,6 +221,60 @@ func TestTheOldestPageGetsTheLastRequest(t *testing.T) {
 	}
 	if len(channel.asks) != 1 || channel.asks[0].messageID != first {
 		t.Errorf("asked about %v, want only the older page", channel.asks)
+	}
+}
+
+func TestPage31GetsItsTurnWhileTheFirstThirtyStayOpen(t *testing.T) {
+	clock, channel, poller := stubbed(t)
+	newest := nthMessageID(PollBudgetPerMinute)
+	for i := 0; i <= PollBudgetPerMinute; i++ {
+		if err := poller.Watch(nthMessageID(i)); err != nil {
+			t.Fatal(err)
+		}
+		clock.at = clock.at.Add(time.Millisecond)
+	}
+	channel.answer = func(id string) (Status, error) {
+		if id == newest {
+			return Status{State: "acked"}, nil
+		}
+		return Status{State: "queued"}, nil
+	}
+
+	// The first budget goes on the older thirty, the next one opens a minute
+	// on.
+	pollsOver(t, clock, channel, poller, 62)
+	if status, ok := poller.Last(newest); !ok || !status.Done() {
+		t.Errorf("Last(newest) = %+v, %v, want the ack", status, ok)
+	}
+	if poller.Open() != PollBudgetPerMinute {
+		t.Errorf("open = %d, want %d", poller.Open(), PollBudgetPerMinute)
+	}
+}
+
+func TestThePageAskedAboutLongestAgoGoesNext(t *testing.T) {
+	clock, channel, poller := stubbed(t)
+	poller.Budget = 1
+	first, second := nthMessageID(1), nthMessageID(2)
+	if err := poller.Watch(first); err != nil {
+		t.Fatal(err)
+	}
+	clock.at = clock.at.Add(time.Second)
+	if err := poller.Watch(second); err != nil {
+		t.Fatal(err)
+	}
+
+	var asked []string
+	for i := 0; i < 4; i++ {
+		if _, err := poller.Tick(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		clock.at = clock.at.Add(time.Minute)
+	}
+	for _, a := range channel.asks {
+		asked = append(asked, a.messageID)
+	}
+	if want := []string{first, second, first, second}; !reflect.DeepEqual(asked, want) {
+		t.Errorf("asked about %v, want %v", asked, want)
 	}
 }
 

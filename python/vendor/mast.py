@@ -19,6 +19,7 @@ copied into a project that does not want a dependency. See tools/vendor.py.
 import collections
 import datetime
 import json
+import math
 import re
 import time
 import urllib.error
@@ -415,7 +416,7 @@ class _Watched:
     def __init__(self, message_id, at):
         self.message_id = message_id
         self.started = at
-        self.last_poll = 0.0
+        self.last_poll = -math.inf
         self.status = None
 
     def due(self, now):
@@ -429,11 +430,12 @@ class _Watched:
 class Poller:
     """Watches open pages on one channel and stops when they settle.
 
-    Several pages at once share the channel's poll budget, so the oldest is
-    asked about first when there is not enough of it to go round: the page that
-    has been waiting longest is the one somebody is still waiting on. A 429
-    backs the whole channel off rather than the one page, because the limit
-    belongs to the key.
+    Several pages at once share the channel's poll budget. When there is not
+    enough of it to go round, a page nobody has asked about yet goes first,
+    then the one asked about longest ago, and the oldest wins a tie. Going by
+    age alone would let the first few pages spend every minute's budget and
+    never reach the rest. A 429 backs the whole channel off rather than the one
+    page, because the limit belongs to the key.
     """
 
     def __init__(self, channel, budget_per_min=POLL_BUDGET_PER_MIN,
@@ -472,7 +474,7 @@ class Poller:
             return settled
 
         due = [w for w in self._open.values() if w.due(now)]
-        due.sort(key=lambda w: w.started)
+        due.sort(key=lambda w: (w.last_poll, w.started))
         for watched in due:
             limit = {}
             if deadline is not None:

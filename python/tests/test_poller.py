@@ -151,6 +151,32 @@ class Budget(unittest.TestCase):
         poller.tick()
         self.assertEqual(self.channel.asked, [FIRST])
 
+    def test_page_31_gets_its_turn_while_the_first_thirty_stay_open(self):
+        ids = ["mm_%032x" % n for n in range(POLL_BUDGET_PER_MIN + 1)]
+        for message_id in ids:
+            self.poller.watch(message_id)
+            self.clock.advance(0.001)
+        self.channel.answers[ids[-1]] = {"id": ids[-1], "state": "acked"}
+        # The first budget goes on the older thirty, the next one opens a
+        # minute on.
+        settled = {}
+        for _ in range(62):
+            settled.update(self.poller.tick())
+            self.clock.advance(1)
+        self.assertEqual(list(settled), [ids[-1]])
+        self.assertEqual(self.poller.open_count, POLL_BUDGET_PER_MIN)
+
+    def test_the_page_asked_about_longest_ago_goes_next(self):
+        poller = Poller(self.channel, budget_per_min=1, clock=self.clock,
+                        sleep=lambda s: None)
+        poller.watch(FIRST)
+        self.clock.advance(1)
+        poller.watch(SECOND)
+        for _ in range(4):
+            poller.tick()
+            self.clock.advance(60)
+        self.assertEqual(self.channel.asked, [FIRST, SECOND, FIRST, SECOND])
+
     def test_both_get_asked_about_once_there_is_room(self):
         self.poller.watch(FIRST)
         self.poller.watch(SECOND)

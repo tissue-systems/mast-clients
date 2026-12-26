@@ -341,7 +341,7 @@ class Watched {
   constructor(messageId, at) {
     this.messageId = messageId;
     this.started = at;
-    this.lastPoll = 0;
+    this.lastPoll = -Infinity;
   }
 
   due(at) {
@@ -354,10 +354,11 @@ class Watched {
 }
 
 // Watches open pages on one channel and stops when they settle. Several at once
-// share the channel's budget, so the oldest is asked about first when there is
-// not enough to go round: it is the one somebody is still standing over. A 429
-// backs the whole channel off rather than the one page, because the limit
-// belongs to the key.
+// share the channel's budget. When there is not enough to go round, a page
+// nobody has asked about yet goes first, then the one asked about longest ago,
+// and the oldest wins a tie. Going by age alone would let the first few pages
+// spend every minute's budget and never reach the rest. A 429 backs the whole
+// channel off rather than the one page, because the limit belongs to the key.
 export class Poller {
   constructor(channel, options = {}) {
     this.channel = channel;
@@ -400,7 +401,8 @@ export class Poller {
     if (at < this._pausedUntil) return settled;
 
     const due = [...this._open.values()].filter((w) => w.due(at));
-    due.sort((a, b) => a.started - b.started);
+    // Two pages never asked about subtract to NaN, which falls through to age.
+    due.sort((a, b) => a.lastPoll - b.lastPoll || a.started - b.started);
 
     for (const watched of due) {
       const left = deadline === null ? null : deadline - this._now();

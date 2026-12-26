@@ -146,6 +146,33 @@ describe("the budget", () => {
     assert.deepEqual(channel.asks.map((a) => a.messageId), [FIRST]);
   });
 
+  test("page 31 gets its turn while the first thirty stay open", async () => {
+    const { clock, channel, poller } = setup();
+    const ids = Array.from({ length: POLL_BUDGET_PER_MIN + 1 }, (_, i) => messageId(i));
+    for (const id of ids) {
+      poller.watch(id);
+      clock.t += 0.001;
+    }
+    const newest = ids[ids.length - 1];
+    channel.answer = (id) => new Status({ state: id === newest ? "acked" : "queued" });
+    // The first budget goes on the older thirty, the next one opens a minute on.
+    await pollsOver(clock, channel, poller, 62);
+    assert.equal(poller.lastStatus(newest)?.state, "acked");
+    assert.equal(poller.openCount, POLL_BUDGET_PER_MIN);
+  });
+
+  test("the page asked about longest ago goes next", async () => {
+    const { clock, channel, poller } = setup({ budgetPerMinute: 1 });
+    poller.watch(FIRST);
+    clock.t += 1;
+    poller.watch(SECOND);
+    for (let i = 0; i < 4; i += 1) {
+      await poller.tick();
+      clock.t += 60;
+    }
+    assert.deepEqual(channel.asks.map((a) => a.messageId), [FIRST, SECOND, FIRST, SECOND]);
+  });
+
   test("both get asked about when there is room for both", async () => {
     const { clock, channel, poller } = setup();
     poller.watch(FIRST);

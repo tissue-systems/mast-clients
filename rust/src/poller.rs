@@ -38,10 +38,12 @@ impl Watched {
 
 /// Watches open pages on one channel until they settle.
 ///
-/// Several at once share the channel's request budget, so the oldest is asked
-/// about first when there is not enough to go round: it is the one somebody is
-/// still standing over. A 429 backs off the whole channel rather than the one
-/// page, because the limit belongs to the key.
+/// Several at once share the channel's request budget. When there is not enough
+/// to go round, a page nobody has asked about yet goes first, then the one
+/// asked about longest ago, and the oldest wins a tie. Going by age alone would
+/// let the first few pages spend every minute's budget and never reach the
+/// rest. A 429 backs off the whole channel rather than the one page, because
+/// the limit belongs to the key.
 pub struct Poller<'a> {
     channel: &'a Channel,
     budget: usize,
@@ -136,15 +138,15 @@ impl<'a> Poller<'a> {
             return Ok(settled);
         }
 
-        let mut due: Vec<(String, f64)> = self
+        let mut due: Vec<(String, f64, f64)> = self
             .open
             .iter()
             .filter(|(_, page)| page.due(at))
-            .map(|(id, page)| (id.clone(), page.started))
+            .map(|(id, page)| (id.clone(), page.last_poll, page.started))
             .collect();
-        due.sort_by(|a, b| a.1.total_cmp(&b.1));
+        due.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)));
 
-        for (message_id, _) in due {
+        for (message_id, _, _) in due {
             let left = self.left(deadline);
             if left.is_some_and(|left| left.is_zero()) {
                 break;

@@ -3,7 +3,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mast::{Channel, Error, Poller};
+use mast::{Channel, Error, Poller, POLL_BUDGET_PER_MINUTE};
 use support::{channel, error_body, message_id, rate_limited, Clock, Scripted, Stub};
 
 const QUEUED: &str = r#"{"id":"mm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"queued"}"#;
@@ -145,6 +145,60 @@ async fn asks_about_the_oldest_page_first_when_the_budget_is_short() {
     assert!(asked.contains(&message_id('a')), "{asked}");
     assert!(asked.contains(&message_id('b')), "{asked}");
     assert!(!asked.contains(&message_id('c')), "{asked}");
+}
+
+#[tokio::test]
+async fn page_31_gets_its_turn_while_the_first_thirty_stay_open() {
+    let ids: Vec<String> = (0..=POLL_BUDGET_PER_MINUTE)
+        .map(|n| format!("mm_{n:032x}"))
+        .collect();
+    let newest = ids[POLL_BUDGET_PER_MINUTE].clone();
+    let acked = newest.clone();
+    let transport = Scripted::new(move |request| {
+        let body = if request.url.ends_with(&acked) {
+            ACKED
+        } else {
+            QUEUED
+        };
+        Some(support::json(200, body))
+    });
+    let channel = transport.channel();
+    let clock = Clock::new();
+    let mut poller = watching(&channel, &clock);
+    for id in &ids {
+        poller.watch(id).unwrap();
+        clock.advance(0.001);
+    }
+
+    // The first budget goes on the older thirty, the next one opens a minute
+    // on.
+    for _ in 0..62 {
+        poller.tick().await.unwrap();
+        clock.advance(1.0);
+    }
+    assert_eq!(transport.asks(&newest), 1);
+    assert!(poller.last(&newest).unwrap().acknowledged());
+    assert_eq!(poller.open_count(), POLL_BUDGET_PER_MINUTE);
+}
+
+#[tokio::test]
+async fn the_page_asked_about_longest_ago_goes_next() {
+    let stub = Stub::answering(200, QUEUED);
+    let channel = channel(&stub);
+    let clock = Clock::new();
+    let mut poller = watching(&channel, &clock).with_budget(1);
+    let (first, second) = (message_id('a'), message_id('b'));
+    poller.watch(&first).unwrap();
+    clock.advance(1.0);
+    poller.watch(&second).unwrap();
+
+    for _ in 0..4 {
+        poller.tick().await.unwrap();
+        clock.advance(60.0);
+    }
+    let urls = stub.urls();
+    let turns: Vec<bool> = urls.iter().map(|url| url.ends_with(&first)).collect();
+    assert_eq!(turns, [true, false, true, false]);
 }
 
 #[tokio::test]

@@ -111,8 +111,9 @@ for (id, status) in poller.run(Some(Duration::from_secs(600))).await? {
 It asks about a page every 3 seconds for the first half minute, every 10 up to
 five minutes, then every 30, and spends at most 30 requests a minute so half the
 channel's budget is always left for sending. When several pages are open and the
-budget runs short, the oldest is asked about first. A 429 backs off the whole
-channel, because the limit belongs to the key.
+budget runs short, a page that has not been asked about yet goes first, then the
+one asked about longest ago, so every page gets its turn. A 429 backs off the
+whole channel, because the limit belongs to the key.
 
 The timeout covers the requests as well as the sleeps between them, and a
 timeout of zero looks once. Running out of time is not a failed page: whatever
